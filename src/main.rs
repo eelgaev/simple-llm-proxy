@@ -23,6 +23,8 @@ fn build_app(state: Arc<state::AppState>) -> Router {
             post(routes::proxy_model_request),
         )
         .route("/v1/models", get(routes::list_models))
+        .route("/v1/models/{*id}", get(routes::get_model))
+        .route("/models", get(routes::list_models))
         .route("/health", get(routes::health))
         .route("/props", get(routes::get_props))
         .layer(axum::middleware::from_fn_with_state(
@@ -252,5 +254,95 @@ mod tests {
         proxy_task.abort();
         backend_task.abort();
         let _ = tokio::fs::remove_file(file).await;
+    }
+
+    #[tokio::test]
+    async fn model_endpoints_pass_metadata_through_and_fill_context() {
+        let backend = Router::new().route(
+            "/v1/models",
+            get(|| async {
+                axum::Json(serde_json::json!({
+                    "object": "list",
+                    "data": [{
+                        "id": "org/llama",
+                        "object": "model",
+                        "owned_by": "llamacpp",
+                        "meta": {"n_ctx": 16384, "n_ctx_train": 131072, "n_vocab": 128256},
+                        "architecture": {
+                            "input_modalities": ["text"],
+                            "output_modalities": ["text"]
+                        },
+                        "capabilities": {"tools": true}
+                    }]
+                }))
+            }),
+        );
+        let backend_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_address = backend_listener.local_addr().unwrap();
+        let backend_task = tokio::spawn(async move {
+            axum::serve(backend_listener, backend).await.unwrap();
+        });
+
+        let mut servers = HashMap::new();
+        servers.insert(
+            "configured".to_string(),
+            vec![config::ServerEntry::Url(format!(
+                "http://{backend_address}"
+            ))],
+        );
+        let config = config::Config {
+            listen: "127.0.0.1:0".into(),
+            api_tokens: vec!["proxy-secret".into()],
+            servers,
+        };
+        let file = std::env::temp_dir().join(format!(
+            "simple-llm-proxy-models-{}-{}.json",
+            std::process::id(),
+            backend_address.port()
+        ));
+        let state = Arc::new(state::AppState::from_config(config, file));
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_address = proxy_listener.local_addr().unwrap();
+        let proxy_task = tokio::spawn(async move {
+            axum::serve(proxy_listener, build_app(state)).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let get_json = |path: &str| {
+            client
+                .get(format!("http://{proxy_address}{path}"))
+                .bearer_auth("proxy-secret")
+                .send()
+        };
+
+        for path in ["/v1/models", "/models"] {
+            let response = get_json(path).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body: serde_json::Value = response.json().await.unwrap();
+            let model = &body["data"][0];
+            assert_eq!(model["id"], "org/llama");
+            assert_eq!(model["max_model_len"], 16384);
+            assert_eq!(model["context_length"], 16384);
+            assert_eq!(model["meta"]["n_ctx"], 16384);
+            assert_eq!(model["meta"]["n_ctx_train"], 131072);
+            assert_eq!(model["meta"]["n_vocab"], 128256);
+            assert_eq!(model["architecture"]["output_modalities"][0], "text");
+            assert_eq!(model["capabilities"]["tools"], true);
+        }
+
+        let response = get_json("/v1/models/org/llama").await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let model: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(model["id"], "org/llama");
+        assert_eq!(model["max_model_len"], 16384);
+
+        let response = get_json("/v1/models/missing").await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let error: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(error["error"]["type"], "NotFoundError");
+        assert_eq!(error["error"]["param"], "model");
+
+        proxy_task.abort();
+        backend_task.abort();
     }
 }

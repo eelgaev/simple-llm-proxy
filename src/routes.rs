@@ -227,8 +227,12 @@ pub async fn proxy_model_request(
     .await
 }
 
-pub async fn list_models(State(state): State<Arc<AppState>>) -> axum::Json<serde_json::Value> {
+async fn refresh_models(state: &AppState) {
     let _ = tokio::time::timeout(std::time::Duration::from_secs(3), state.discover_models()).await;
+}
+
+pub async fn list_models(State(state): State<Arc<AppState>>) -> axum::Json<serde_json::Value> {
+    refresh_models(&state).await;
 
     let model_map = state.model_map.load();
     // Each model object is served exactly as its backend reported it, so
@@ -253,6 +257,32 @@ pub async fn list_models(State(state): State<Arc<AppState>>) -> axum::Json<serde
     }
 
     axum::Json(body)
+}
+
+/// One model object, the same one `/v1/models` lists. Ids may contain `/`
+/// (`org/name`, registered `host/model`), so the route captures the rest of
+/// the path. Unknown ids get vLLM's OpenAI-style 404.
+pub async fn get_model(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    refresh_models(&state).await;
+
+    let model_map = state.model_map.load();
+    match model_map.get(&id) {
+        Some(entry) => axum::Json(entry.info.clone()).into_response(),
+        None => {
+            let body = serde_json::json!({
+                "error": {
+                    "message": format!("The model `{id}` does not exist."),
+                    "type": "NotFoundError",
+                    "param": "model",
+                    "code": 404,
+                }
+            });
+            (StatusCode::NOT_FOUND, axum::Json(body)).into_response()
+        }
+    }
 }
 
 // The two handlers below exist solely for llama.cpp-flavored clients (e.g.
