@@ -156,6 +156,7 @@ impl AppState {
                             .unwrap_or_else(|| id.to_string());
                         let mut info = model.clone();
                         info["id"] = serde_json::Value::String(exposed_id.clone());
+                        fill_context_fields(&mut info);
                         if let Some(prefix) = gpu_set.model_prefix.as_deref()
                             && let Some(aliases) =
                                 info.get_mut("aliases").and_then(|v| v.as_array_mut())
@@ -260,4 +261,141 @@ impl AppState {
 
 fn discovered_group_name(host: IpAddr, port: u16) -> String {
     format!("discovered-{host}-{port}")
+}
+
+/// Engines publish the per-sequence context length under different names:
+/// vLLM/sglang/Atlas use `max_model_len`, llama.cpp's router and OpenRouter use
+/// `context_length`, and llama.cpp's single-model server uses `meta.n_ctx`.
+/// When a backend publishes at least one of them, fill in the missing ones
+/// with the same value so every client finds the field it reads. Values the
+/// backend did send are never overwritten, and nothing is invented when it
+/// sent none (`meta.n_ctx_train` in particular is only ever passed through).
+pub fn fill_context_fields(info: &mut serde_json::Value) {
+    fn positive(value: Option<&serde_json::Value>) -> Option<u64> {
+        value.and_then(|v| v.as_u64()).filter(|&n| n > 0)
+    }
+
+    let Some(object) = info.as_object_mut() else {
+        return;
+    };
+    let meta_n_ctx = object.get("meta").and_then(|meta| meta.get("n_ctx"));
+    let Some(n_ctx) = positive(object.get("max_model_len"))
+        .or_else(|| positive(meta_n_ctx))
+        .or_else(|| positive(object.get("context_length")))
+    else {
+        return;
+    };
+
+    object
+        .entry("max_model_len")
+        .or_insert_with(|| n_ctx.into());
+    object
+        .entry("context_length")
+        .or_insert_with(|| n_ctx.into());
+    let meta = object
+        .entry("meta")
+        .or_insert_with(|| serde_json::Value::Object(Default::default()));
+    if let Some(meta) = meta.as_object_mut() {
+        meta.entry("n_ctx").or_insert_with(|| n_ctx.into());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn filled(mut info: serde_json::Value) -> serde_json::Value {
+        fill_context_fields(&mut info);
+        info
+    }
+
+    #[test]
+    fn max_model_len_fills_context_length_and_meta() {
+        let info = filled(json!({
+            "id": "qwen",
+            "object": "model",
+            "max_model_len": 32768,
+            "root": "Qwen/Qwen3",
+            "parent": null,
+            "permission": [{"id": "modelperm-qwen", "allow_sampling": true}],
+        }));
+        assert_eq!(info["max_model_len"], 32768);
+        assert_eq!(info["context_length"], 32768);
+        assert_eq!(info["meta"], json!({"n_ctx": 32768}));
+        // Unrelated fields pass through untouched.
+        assert_eq!(info["root"], "Qwen/Qwen3");
+        assert!(info["parent"].is_null());
+        assert_eq!(info["permission"][0]["id"], "modelperm-qwen");
+    }
+
+    #[test]
+    fn meta_n_ctx_fills_top_level_fields_and_keeps_meta() {
+        let meta = json!({
+            "vocab_type": 2,
+            "n_vocab": 151936,
+            "n_ctx": 8192,
+            "n_ctx_train": 262144,
+            "n_embd": 2048,
+            "n_params": 30532122624u64,
+            "size": 17280000000u64,
+            "ftype": 15,
+        });
+        let info = filled(json!({
+            "id": "gemma",
+            "meta": meta.clone(),
+            "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["text"]},
+            "capabilities": {"vision": true},
+        }));
+        assert_eq!(info["max_model_len"], 8192);
+        assert_eq!(info["context_length"], 8192);
+        assert_eq!(info["meta"], meta);
+        assert_eq!(
+            info["architecture"]["input_modalities"],
+            json!(["text", "image"])
+        );
+        assert_eq!(info["capabilities"], json!({"vision": true}));
+    }
+
+    #[test]
+    fn context_length_fills_the_rest_without_n_ctx_train() {
+        let info = filled(json!({"id": "m", "context_length": 4096}));
+        assert_eq!(info["max_model_len"], 4096);
+        assert_eq!(info["meta"], json!({"n_ctx": 4096}));
+        assert!(info["meta"].get("n_ctx_train").is_none());
+    }
+
+    #[test]
+    fn published_values_are_never_overwritten() {
+        let info = filled(json!({
+            "id": "m",
+            "max_model_len": 4096,
+            "context_length": 131072,
+            "meta": {"n_ctx": 2048},
+        }));
+        assert_eq!(info["max_model_len"], 4096);
+        assert_eq!(info["context_length"], 131072);
+        assert_eq!(info["meta"]["n_ctx"], 2048);
+    }
+
+    #[test]
+    fn nothing_is_added_without_a_context_field() {
+        let original = json!({
+            "id": "m",
+            "object": "model",
+            "meta": {"n_ctx_train": 131072},
+            "capabilities": {},
+        });
+        assert_eq!(filled(original.clone()), original);
+        // Zero, negative or non-numeric values don't count as a context length.
+        let zero = json!({"id": "m", "max_model_len": 0, "context_length": "big"});
+        assert_eq!(filled(zero.clone()), zero);
+    }
+
+    #[test]
+    fn non_object_meta_is_left_alone() {
+        let info = filled(json!({"id": "m", "max_model_len": 1024, "meta": null}));
+        assert_eq!(info["context_length"], 1024);
+        assert!(info["meta"].is_null());
+    }
 }

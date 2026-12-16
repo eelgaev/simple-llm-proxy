@@ -53,7 +53,14 @@ If no config path is given, it defaults to `config.toml` in the current director
 - `POST /v1/rerank` — proxied to a backend
 - `POST /v1/messages` — proxied to a backend (llama.cpp's Anthropic Messages API)
 - `POST /v1/messages/count_tokens` — proxied to a backend (llama.cpp only)
-- `GET /v1/models` — aggregates models from all backends
+- `GET /v1/models` (also `GET /models`) — aggregates models from all backends. Each model object is
+  passed through as its backend reported it (`meta`, `architecture`, `capabilities`, `root`, `parent`,
+  `permission`, ...). When a backend publishes one of the per-sequence context fields --
+  `max_model_len` (vLLM/sglang), `context_length` (llama.cpp router, OpenRouter) or `meta.n_ctx`
+  (llama.cpp) -- the missing ones are filled with the same value; fields the backend sent are never
+  changed, and `meta.n_ctx_train` is only ever passed through
+- `GET /v1/models/{id}` — one model object (ids may contain `/`); unknown ids return a 404 OpenAI
+  error object (`type: "NotFoundError"`, `param: "model"`)
 - `POST /register` — discovers and persists a llama.cpp backend (the only unauthenticated route)
 - `GET /health` — liveness check (always `{"status":"ok"}` if the proxy process is up)
 - `GET /props` — mirrors llama.cpp's `/props`; proxied to a backend so clients (e.g. pi-llama-cpp)
