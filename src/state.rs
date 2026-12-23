@@ -147,6 +147,12 @@ impl AppState {
             };
 
             if let Some(data) = data {
+                // Strata's model objects have no `owned_by`; its `/props` says who it is.
+                let fallback = if data.iter().any(|model| engine_name(model).is_none()) {
+                    self.engine_from_props(gpu_set).await
+                } else {
+                    None
+                };
                 for model in data {
                     if let Some(id) = model.get("id").and_then(|i| i.as_str()) {
                         let exposed_id = gpu_set
@@ -157,6 +163,11 @@ impl AppState {
                         let mut info = model.clone();
                         info["id"] = serde_json::Value::String(exposed_id.clone());
                         fill_context_fields(&mut info);
+                        if info.get("engine").is_none()
+                            && let Some(engine) = engine_name(model).or_else(|| fallback.clone())
+                        {
+                            info["engine"] = engine.into();
+                        }
                         if let Some(prefix) = gpu_set.model_prefix.as_deref()
                             && let Some(aliases) =
                                 info.get_mut("aliases").and_then(|v| v.as_array_mut())
@@ -204,6 +215,23 @@ impl AppState {
         );
 
         self.model_map.store(Arc::new(new_map));
+    }
+
+    /// The engine behind `gpu_set` by its `/props`, for backends whose model objects don't say.
+    async fn engine_from_props(&self, gpu_set: &GpuSet) -> Option<String> {
+        let server = &gpu_set.servers[0];
+        let mut req = self
+            .client_for(gpu_set)
+            .get(format!("{}/props", server.url().trim_end_matches('/')))
+            .timeout(std::time::Duration::from_secs(1));
+        if let Some(token) = server.token() {
+            req = req.bearer_auth(token);
+        }
+        let props: serde_json::Value = req.send().await.ok()?.json().await.ok()?;
+        props["build_info"]
+            .as_str()
+            .filter(|build| build.starts_with("Strata"))
+            .map(|_| "Strata".to_string())
     }
 
     pub async fn add_discovered_host(
@@ -263,6 +291,24 @@ fn discovered_group_name(host: IpAddr, port: u16) -> String {
     format!("discovered-{host}-{port}")
 }
 
+/// The engine that serves `model`, from the `owned_by` every engine but Strata sets. A name
+/// this proxy doesn't know is returned as the backend wrote it.
+fn engine_name(model: &serde_json::Value) -> Option<String> {
+    let owner = model
+        .get("owned_by")?
+        .as_str()
+        .filter(|owner| !owner.is_empty())?;
+    let name = match owner.to_ascii_lowercase().as_str() {
+        "legion" => "Legion",
+        "llamacpp" | "llama.cpp" => "llama.cpp",
+        "vllm" => "vLLM",
+        "sglang" => "SGLang",
+        "strata" => "Strata",
+        _ => owner,
+    };
+    Some(name.to_string())
+}
+
 /// Engines publish the per-sequence context length under different names:
 /// vLLM/sglang/Atlas use `max_model_len`, llama.cpp's router and OpenRouter use
 /// `context_length`, and llama.cpp's single-model server uses `meta.n_ctx`.
@@ -308,6 +354,27 @@ mod tests {
     fn filled(mut info: serde_json::Value) -> serde_json::Value {
         fill_context_fields(&mut info);
         info
+    }
+
+    #[test]
+    fn engine_comes_from_owned_by() {
+        for (owner, engine) in [
+            ("legion", "Legion"),
+            ("llamacpp", "llama.cpp"),
+            ("vllm", "vLLM"),
+            ("sglang", "SGLang"),
+            ("my-engine", "my-engine"),
+        ] {
+            let model = serde_json::json!({ "id": "m", "owned_by": owner });
+            assert_eq!(engine_name(&model).as_deref(), Some(engine));
+        }
+        for model in [
+            serde_json::json!({ "id": "m" }),
+            serde_json::json!({ "id": "m", "owned_by": "" }),
+            serde_json::json!({ "id": "m", "owned_by": null }),
+        ] {
+            assert_eq!(engine_name(&model), None);
+        }
     }
 
     #[test]
