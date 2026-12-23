@@ -328,6 +328,8 @@ mod tests {
             assert_eq!(model["meta"]["n_vocab"], 128256);
             assert_eq!(model["architecture"]["output_modalities"][0], "text");
             assert_eq!(model["capabilities"]["tools"], true);
+            assert_eq!(model["owned_by"], "llamacpp");
+            assert_eq!(model["engine"], "llama.cpp");
         }
 
         let response = get_json("/v1/models/org/llama").await.unwrap();
@@ -344,5 +346,44 @@ mod tests {
 
         proxy_task.abort();
         backend_task.abort();
+    }
+
+    /// Strata lists models without `owned_by` and names itself in `/props`.
+    #[tokio::test]
+    async fn strata_is_recognized_by_its_props() {
+        let backend = Router::new()
+            .route(
+                "/v1/models",
+                get(|| async {
+                    axum::Json(serde_json::json!({"data": [
+                        {"id": "bare"},
+                        {"id": "named", "engine": "its own name"}
+                    ]}))
+                }),
+            )
+            .route(
+                "/props",
+                get(|| async { axum::Json(serde_json::json!({"build_info": "Strata 0.1.41"})) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, backend).await.unwrap() });
+
+        let config = config::Config {
+            listen: "127.0.0.1:0".into(),
+            api_tokens: vec!["proxy-secret".into()],
+            servers: HashMap::from([(
+                "strata".to_string(),
+                vec![config::ServerEntry::Url(format!("http://{address}"))],
+            )]),
+        };
+        let file =
+            std::env::temp_dir().join(format!("simple-llm-proxy-strata-{}.json", address.port()));
+        let state = state::AppState::from_config(config, file);
+        state.discover_models().await;
+        let models = state.model_map.load();
+        assert_eq!(models["bare"].info["engine"], "Strata");
+        assert_eq!(models["named"].info["engine"], "its own name");
+        task.abort();
     }
 }

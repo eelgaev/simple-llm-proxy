@@ -59,6 +59,9 @@ If no config path is given, it defaults to `config.toml` in the current director
   `max_model_len` (vLLM/sglang), `context_length` (llama.cpp router, OpenRouter) or `meta.n_ctx`
   (llama.cpp) -- the missing ones are filled with the same value; fields the backend sent are never
   changed, and `meta.n_ctx_train` is only ever passed through
+  - `engine` names the engine behind each model: `Legion`, `llama.cpp`, `vLLM`, `SGLang` or `Strata`.
+    It comes from the backend's `owned_by`, or from `/props` for Strata, which doesn't send that
+    field. An `owned_by` the proxy doesn't know is used as it is
 - `GET /v1/models/{id}` — one model object (ids may contain `/`); unknown ids return a 404 OpenAI
   error object (`type: "NotFoundError"`, `param: "model"`)
 - `POST /register` — discovers and persists a llama.cpp backend (the only unauthenticated route)
